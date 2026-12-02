@@ -27,7 +27,8 @@ from transformers import MixtralConfig
 
 from sglang.srt.distributed import (
     get_pp_group,
-    tensor_model_parallel_all_reduce,
+    moe_expert_parallel_all_reduce,
+    moe_tensor_model_parallel_all_reduce,
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -47,6 +48,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation, get_global_expert_location_metadata
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.layers.moe import should_skip_post_experts_all_reduce
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import add_prefix, make_layers
@@ -76,7 +80,9 @@ class MixtralMoE(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        self.tp_size = get_parallel().tp_size
+        self.tp_size = get_parallel().moe_tp_size
+        self.ep_size = get_parallel().moe_ep_size
+        self.layer_id = layer_id
         self.hidden_size = hidden_size
 
         # Gate always runs at half / full precision for now.
@@ -92,10 +98,16 @@ class MixtralMoE(nn.Module):
         self.topk = TopK(
             top_k=top_k,
             renormalize=True,
+            layer_id=layer_id,
         )
 
+        expert_location_metadata = get_global_expert_location_metadata()
+        num_physical_experts = (
+            expert_location_metadata.num_physical_experts_at(layer_id)
+            if expert_location_metadata is not None else num_experts
+        )
         self.experts = FusedMoE(
-            num_experts=num_experts,
+            num_experts=num_physical_experts,
             top_k=top_k,
             layer_id=layer_id,
             hidden_size=hidden_size,
@@ -109,12 +121,32 @@ class MixtralMoE(nn.Module):
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, self.hidden_size)
-        # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
-        topk_output = self.topk(hidden_states, router_logits)
+        if hidden_states.shape[0] == 0:
+            # Idle DP ranks must still enter the EP all-to-all with a canonical
+            # contiguous empty routing tensor; running gate/topk on M=0 can
+            # produce non-contiguous empty views rejected by FlashInfer A2A.
+            topk_output = self.topk.empty_topk_output(
+                hidden_states.device, layer_id=self.layer_id
+            )
+        else:
+            # router_logits: (num_tokens, n_experts)
+            router_logits, _ = self.gate(hidden_states)
+            topk_output = self.topk(
+                hidden_states,
+                router_logits,
+                expert_location_dispatch_info=ExpertLocationDispatchInfo.init_new(
+                    self.layer_id
+                ),
+            )
         final_hidden_states = self.experts(hidden_states, topk_output)
-        if self.tp_size > 1:
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
+        if self.ep_size > 1 and not should_skip_post_experts_all_reduce(
+            is_tp_path=False
+        ):
+            final_hidden_states = moe_expert_parallel_all_reduce(final_hidden_states)
+        if self.tp_size > 1 and not should_skip_post_experts_all_reduce(
+            is_tp_path=True
+        ):
+            final_hidden_states = moe_tensor_model_parallel_all_reduce(final_hidden_states)
         return final_hidden_states.view(orig_shape)
 
 
@@ -132,20 +164,24 @@ class MixtralAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
-        tp_size = get_parallel().tp_size
+        # Attention TP differs from model TP when DP attention is enabled.
+        # Each attention-DP rank owns a full attention copy (attn_tp_size=1),
+        # while the MoE layers still use the global TP/EP group.
+        attn_tp_rank = get_parallel().attn_tp_rank
+        attn_tp_size = get_parallel().attn_tp_size
         self.total_num_heads = num_heads
-        assert self.total_num_heads % tp_size == 0
-        self.num_heads = self.total_num_heads // tp_size
+        assert self.total_num_heads % attn_tp_size == 0
+        self.num_heads = self.total_num_heads // attn_tp_size
         self.total_num_kv_heads = num_kv_heads
-        if self.total_num_kv_heads >= tp_size:
+        if self.total_num_kv_heads >= attn_tp_size:
             # Number of KV heads is greater than TP size, so we partition
             # the KV heads across multiple tensor parallel GPUs.
-            assert self.total_num_kv_heads % tp_size == 0
+            assert self.total_num_kv_heads % attn_tp_size == 0
         else:
             # Number of KV heads is less than TP size, so we replicate
             # the KV heads across multiple tensor parallel GPUs.
-            assert tp_size % self.total_num_kv_heads == 0
-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+            assert attn_tp_size % self.total_num_kv_heads == 0
+        self.num_kv_heads = max(1, self.total_num_kv_heads // attn_tp_size)
         self.head_dim = hidden_size // self.total_num_heads
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
@@ -159,6 +195,8 @@ class MixtralAttention(nn.Module):
             self.total_num_kv_heads,
             bias=False,
             quant_config=quant_config,
+            tp_rank=attn_tp_rank,
+            tp_size=attn_tp_size,
             prefix=add_prefix("qkv_proj", prefix),
         )
         self.o_proj = RowParallelLinear(
@@ -166,6 +204,9 @@ class MixtralAttention(nn.Module):
             hidden_size,
             bias=False,
             quant_config=quant_config,
+            tp_rank=attn_tp_rank,
+            tp_size=attn_tp_size,
+            reduce_results=attn_tp_size > 1,
             prefix=add_prefix("o_proj", prefix),
         )
         self.rotary_emb = get_rope(
@@ -191,6 +232,11 @@ class MixtralAttention(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        # DP attention invokes idle forwards on ranks with no local tokens so
+        # every EP rank can enter the same MoE collectives. RoPE cannot reshape
+        # an empty query; preserve the empty [0, hidden_size] tensor instead.
+        if hidden_states.shape[0] == 0:
+            return hidden_states
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self.rotary_emb(positions, q, k)
@@ -475,6 +521,15 @@ class MixtralForCausalLM(nn.Module):
                         weight_loader(param, loaded_weight)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
+
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config):
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers,
+            num_logical_experts=config.num_local_experts,
+            num_groups=None,
+        )
 
 
 EntryClass = MixtralForCausalLM

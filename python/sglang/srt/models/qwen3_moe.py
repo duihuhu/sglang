@@ -32,7 +32,10 @@ from sglang.srt.distributed import (
     moe_tensor_model_parallel_all_reduce,
 )
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.eplb.expert_location import (
+    ModelConfigForExpertLocation,
+    get_global_expert_location_metadata,
+)
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
 from sglang.srt.layers.cp.utils import is_cp_v2_active
@@ -237,6 +240,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         self.tp_size = get_parallel().moe_tp_size
         self.ep_size = get_parallel().moe_ep_size
         self.layer_id = layer_id
+        if layer_id == 0 and os.environ.get("SGLANG_MICROBATCH_ROUTE_CAPTURE_DIR"):
+            from native_route_capture import ensure_capture
+            ensure_capture()
         if self.tp_size > config.num_experts:
             raise ValueError(
                 f"Tensor parallel size {self.tp_size} is greater than "
@@ -251,11 +257,15 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
 
         # Profiling-only static Router Top-K override. This deliberately changes
         # the model function and must never be enabled implicitly in production.
-        router_top_k = int(os.environ.get("SGLANG_PROFILE_ROUTER_TOP_K", config.num_experts_per_tok))
+        router_top_k = int(
+            os.environ.get(
+                "SGLANG_PROFILE_ROUTER_TOP_K", config.num_experts_per_tok
+            )
+        )
         if not 1 <= router_top_k <= config.num_experts_per_tok:
             raise ValueError(
-                f"SGLANG_PROFILE_ROUTER_TOP_K must be in [1, {config.num_experts_per_tok}], "
-                f"got {router_top_k}"
+                "SGLANG_PROFILE_ROUTER_TOP_K must be in "
+                f"[1, {config.num_experts_per_tok}], got {router_top_k}"
             )
         self.topk = TopK(
             top_k=router_top_k,
@@ -264,8 +274,14 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             layer_id=layer_id,
         )
 
+        expert_location_metadata = get_global_expert_location_metadata()
+        num_physical_experts = (
+            expert_location_metadata.num_physical_experts_at(layer_id)
+            if expert_location_metadata is not None
+            else config.num_experts + get_exec().moe.ep_num_redundant_experts
+        )
         self.experts = get_moe_impl_class(quant_config)(
-            num_experts=config.num_experts + get_exec().moe.ep_num_redundant_experts,
+            num_experts=num_physical_experts,
             top_k=router_top_k,
             layer_id=layer_id,
             hidden_size=config.hidden_size,
@@ -296,9 +312,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if get_moe_a2a_backend().is_deepep():
             # TODO: we will support tp < ep in the future
             self.ep_size = get_parallel().moe_ep_size
-            self.num_experts = (
-                config.num_experts + get_exec().moe.ep_num_redundant_experts
-            )
+            self.num_experts = num_physical_experts
             self.top_k = config.num_experts_per_tok
 
     def forward(
@@ -336,6 +350,9 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         # router_logits: (num_tokens, n_experts)
         router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)
+        if os.environ.get("SGLANG_MICROBATCH_ROUTE_CAPTURE_DIR"):
+            from native_route_capture import capture_topk
+            capture_topk(self.layer_id, topk_output.topk_ids)
         final_hidden_states = self.experts(hidden_states, topk_output)
 
         if self.ep_size > 1 and not should_skip_post_experts_all_reduce(

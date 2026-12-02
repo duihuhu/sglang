@@ -1,0 +1,25 @@
+# Allow only code and documentation in the motivation experiments.
+*
+!/.gitignore
+!/README.md
+!/DF/
+!/DF/README.md
+!/DF/test/
+!/DF/test/*.py
+!/DF/test/*.md
+!/DF/test/test/
+!/DF/test/test/*.py
+!/P/
+!/P/*.py
+!/P/*.sh
+!/P/*.md
+!/P/q15-extended-v2/
+!/P/q15-extended-v2/*.py
+!/P/q15-extended-v2/*.sh
+!/P/q15-extended-v2/*.md
+!/P/q15-return-capacity-v1/
+!/P/q15-return-capacity-v1/*.py
+!/P/q15-return-capacity-v1/*.sh
+!/P/q15-return-capacity-v1/*.md
+!/P/overnight1126/
+!/P/overnight1126/controller2345.py

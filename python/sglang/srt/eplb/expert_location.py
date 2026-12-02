@@ -61,6 +61,8 @@ class ExpertLocationMetadata:
     logical_to_all_physical_map: torch.Tensor  # (layers, num_logical_experts, X)
     logical_to_all_physical_map_cpu: torch.Tensor  # CPU copy for performance
     logical_to_all_physical_map_num_valid: torch.Tensor  # (layers, num_logical_experts)
+    # Number of valid physical slots in each layer. Rows may be padded with -1.
+    num_physical_experts_per_layer: torch.Tensor  # (layers,)
     ep_size: int
     # (layers, num_logical_experts)
     logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
@@ -73,7 +75,17 @@ class ExpertLocationMetadata:
 
     @property
     def num_physical_experts(self) -> int:
+        """Maximum padded physical expert count across layers."""
         return self.physical_to_logical_map.shape[1]
+
+    def num_physical_experts_at(self, layer_id: int) -> int:
+        return int(self.num_physical_experts_per_layer[layer_id].item())
+
+    def num_local_physical_experts_at(self, layer_id: int) -> int:
+        count = self.num_physical_experts_at(layer_id)
+        ans, remainder = divmod(count, self.ep_size)
+        assert remainder == 0
+        return ans
 
     @property
     def num_local_physical_experts(self) -> int:
@@ -93,6 +105,10 @@ class ExpertLocationMetadata:
         num_layers_2, num_logical_experts_1 = (
             self.logical_to_all_physical_map_num_valid.shape
         )
+        assert self.num_physical_experts_per_layer.shape == (num_layers_0,)
+        assert torch.all(self.num_physical_experts_per_layer > 0)
+        assert torch.all(self.num_physical_experts_per_layer <= num_physical_experts_0)
+        assert torch.all(self.num_physical_experts_per_layer % self.ep_size == 0)
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
         assert num_physical_experts_0 == num_physical_experts_1
@@ -138,10 +154,19 @@ class ExpertLocationMetadata:
         model_config: ModelConfig,
         physical_to_logical_map,
         moe_ep_rank: int = None,
+        num_physical_experts_per_layer=None,
+        **_plan_metadata,
     ):
+        from sglang.srt.runtime_context import get_exec
+
         if not isinstance(physical_to_logical_map, torch.Tensor):
             physical_to_logical_map = torch.tensor(physical_to_logical_map)
         physical_to_logical_map = physical_to_logical_map.to(server_args.device)
+        if num_physical_experts_per_layer is None:
+            num_physical_experts_per_layer = [physical_to_logical_map.shape[-1]] * physical_to_logical_map.shape[0]
+        num_physical_experts_per_layer = torch.as_tensor(
+            num_physical_experts_per_layer, dtype=torch.int64, device=server_args.device
+        )
 
         common = ExpertLocationMetadata._init_common(server_args, model_config)
 
@@ -149,20 +174,26 @@ class ExpertLocationMetadata:
             return None
 
         model_config_for_expert_location = common["model_config_for_expert_location"]
-        if common["num_physical_experts"] > common["base_num_physical_experts"]:
+        variable_layout = bool(torch.any(num_physical_experts_per_layer != physical_to_logical_map.shape[-1]))
+        if not variable_layout and common["num_physical_experts"] > common["base_num_physical_experts"]:
             if physical_to_logical_map.shape[-1] == common["base_num_physical_experts"]:
                 physical_to_logical_map = append_trivial_expert_slots(
                     physical_to_logical_map,
-                    common["num_physical_experts"]
-                    - common["base_num_physical_experts"],
+                    common["num_physical_experts"] - common["base_num_physical_experts"],
                     model_config_for_expert_location.num_logical_experts,
                 )
+                num_physical_experts_per_layer = torch.full_like(
+                    num_physical_experts_per_layer, physical_to_logical_map.shape[-1]
+                )
             assert physical_to_logical_map.shape[-1] == common["num_physical_experts"]
+        if variable_layout and get_exec().moe.enable_eplb:
+            raise ValueError("Dynamic EPLB updates are not supported with a static per-layer expert layout")
         logical_to_all_physical_map = _compute_logical_to_all_physical_map(
             physical_to_logical_map=physical_to_logical_map,
             num_logical_experts=model_config_for_expert_location.num_logical_experts,
             ep_size=common["ep_size"],
             moe_ep_rank=moe_ep_rank,
+            num_physical_experts_per_layer=num_physical_experts_per_layer,
         )
 
         return ExpertLocationMetadata._init_raw(
@@ -170,6 +201,7 @@ class ExpertLocationMetadata:
             physical_to_logical_map=physical_to_logical_map,
             logical_to_all_physical_map=logical_to_all_physical_map,
             moe_ep_rank=moe_ep_rank,
+            num_physical_experts_per_layer=num_physical_experts_per_layer,
         )
 
     @staticmethod
@@ -273,10 +305,15 @@ class ExpertLocationMetadata:
         physical_to_logical_map: torch.Tensor,
         logical_to_all_physical_map: torch.Tensor,
         moe_ep_rank: Optional[int] = None,
+        num_physical_experts_per_layer: Optional[torch.Tensor] = None,
     ):
         from sglang.srt.runtime_context import get_exec
 
-        _, num_physical_experts = physical_to_logical_map.shape
+        num_layers, num_physical_experts = physical_to_logical_map.shape
+        if num_physical_experts_per_layer is None:
+            num_physical_experts_per_layer = torch.full(
+                (num_layers,), num_physical_experts, dtype=torch.int64, device=physical_to_logical_map.device
+            )
 
         logical_to_all_physical_map_padded = F.pad(
             logical_to_all_physical_map,
@@ -294,6 +331,7 @@ class ExpertLocationMetadata:
             logical_to_all_physical_map=logical_to_all_physical_map_padded,
             logical_to_all_physical_map_cpu=logical_to_all_physical_map_padded.cpu(),
             logical_to_all_physical_map_num_valid=logical_to_all_physical_map_num_valid,
+            num_physical_experts_per_layer=num_physical_experts_per_layer,
             ep_size=ep_size,
             logical_to_rank_dispatch_physical_map=(
                 compute_logical_to_rank_dispatch_physical_map(
@@ -307,6 +345,7 @@ class ExpertLocationMetadata:
                     ),
                 )
                 if get_exec().moe.ep_dispatch_algorithm == "static"
+                and torch.all(num_physical_experts_per_layer == num_physical_experts)
                 else None
             ),
         )
@@ -367,7 +406,7 @@ class ExpertLocationMetadata:
                 )
             return [logical_expert_id]
         if require_global_experts:
-            num_physical_experts = cpu_map[layer_id].shape[-1]
+            num_physical_experts = self.num_physical_experts_at(layer_id)
             return list(
                 range(logical_expert_id, num_physical_experts, self.num_logical_experts)
             )
@@ -545,12 +584,17 @@ def _compute_logical_to_all_physical_map(
     num_logical_experts: int,
     ep_size: int,
     moe_ep_rank: int,
+    num_physical_experts_per_layer: Optional[torch.Tensor] = None,
 ):
     from sglang.srt.runtime_context import get_exec, get_parallel
 
     # This is rarely called, so we use for loops for maximum clarity
 
     num_layers, num_physical_experts = physical_to_logical_map.shape
+    if num_physical_experts_per_layer is None:
+        num_physical_experts_per_layer = torch.full(
+            (num_layers,), num_physical_experts, dtype=torch.int64
+        )
 
     logical_to_all_physical_map = [
         [[] for _ in range(num_logical_experts)] for _ in range(num_layers)
@@ -558,32 +602,34 @@ def _compute_logical_to_all_physical_map(
 
     # Find out the candidate physical experts for each logical expert on each layer
     for layer_id in range(num_layers):
-        for physical_expert_id in range(num_physical_experts):
+        layer_num_physical = int(num_physical_experts_per_layer[layer_id].item())
+        for physical_expert_id in range(layer_num_physical):
             logical_expert_id = physical_to_logical_map[
                 layer_id, physical_expert_id
             ].item()
-            logical_to_all_physical_map[layer_id][logical_expert_id].append(
-                physical_expert_id
-            )
+            if logical_expert_id < 0:
+                continue
+            if logical_expert_id >= num_logical_experts:
+                raise ValueError(f"invalid logical expert {logical_expert_id} in layer {layer_id}")
+            logical_to_all_physical_map[layer_id][logical_expert_id].append(physical_expert_id)
 
     # Replace by the physical expert on local GPU or node if possible. Skipped
     # without an a2a backend, where all EP ranks must agree on the pick: this
     # collapse is per-rank, and the full candidate list is what lets the dispatch
     # spread a hot expert over its replicas. See ExpertLocationDispatchInfo.
     if moe_ep_rank is not None and get_exec().moe.moe_a2a_backend != "none":
-        num_local_gpu_physical_experts = num_physical_experts // ep_size
         prefer_same_node = _prefer_same_node_experts()
         num_gpus_per_node = (
             get_parallel().ep_size // get_parallel().nnodes
             if prefer_same_node
             else None
         )
-        num_local_node_physical_experts = (
-            num_local_gpu_physical_experts * num_gpus_per_node
-            if num_gpus_per_node is not None
-            else None
-        )
         for layer_id in range(num_layers):
+            num_local_gpu_physical_experts = int(num_physical_experts_per_layer[layer_id].item()) // ep_size
+            num_local_node_physical_experts = (
+                num_local_gpu_physical_experts * num_gpus_per_node
+                if num_gpus_per_node is not None else None
+            )
             for logical_expert_id in range(num_logical_experts):
                 # Try to find the nearest physical expert
                 nearest_expert = _find_nearest_expert(

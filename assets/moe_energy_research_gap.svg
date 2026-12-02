@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+<defs>
+  <marker id="arrow" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12Z" fill="#475569"/></marker>
+  <marker id="arrowBlue" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12Z" fill="#2563EB"/></marker>
+  <marker id="arrowRed" markerWidth="12" markerHeight="12" refX="10" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12Z" fill="#DC2626"/></marker>
+  <style>
+    .cn{font-family:"Noto Sans CJK SC","Microsoft YaHei","PingFang SC",Arial,sans-serif}
+    .title{font-size:52px;font-weight:750;fill:#0F172A}.sub{font-size:25px;fill:#64748B}
+    .h1{font-size:34px;font-weight:750}.h2{font-size:26px;font-weight:700}.body{font-size:23px;fill:#334155}.small{font-size:20px;fill:#475569}
+    .block{font-size:25px;font-weight:750;text-anchor:middle;dominant-baseline:middle}.center{text-anchor:middle}.bold{font-weight:700}
+  </style>
+</defs>
+<rect width="1920" height="1080" fill="#FFFFFF"/>
+
+<!-- Title -->
+<text x="80" y="73" class="cn title">研究背景：MoE 推理仍缺少特性感知的能效优化</text>
+<text x="80" y="113" class="cn sub">已有工作可以细分推理阶段，但其能耗建模主要面向 Dense 模型，难以刻画 MoE 的动态专家负载</text>
+
+<!-- Section 1 -->
+<rect x="55" y="145" width="1810" height="244" rx="22" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="3"/>
+<text x="90" y="194" class="cn h1" fill="#1E3A8A">已有工作：细粒度划分，但阶段内部统一调频</text>
+
+<text x="105" y="244" class="cn h2" fill="#2563EB">Prefill（P）</text>
+<rect x="105" y="267" width="245" height="74" rx="12" fill="#DBEAFE" stroke="#60A5FA" stroke-width="3"/>
+<text x="227" y="305" class="cn block" fill="#1E40AF">PA · Attention</text>
+<path d="M355 304 L405 304" stroke="#475569" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="420" y="267" width="245" height="74" rx="12" fill="#DCFCE7" stroke="#4ADE80" stroke-width="3"/>
+<text x="542" y="305" class="cn block" fill="#166534">PF · FFN</text>
+
+<text x="760" y="244" class="cn h2" fill="#7C3AED">Decode（D）</text>
+<rect x="760" y="267" width="245" height="74" rx="12" fill="#EDE9FE" stroke="#A78BFA" stroke-width="3"/>
+<text x="882" y="305" class="cn block" fill="#5B21B6">DA · Attention</text>
+<path d="M1010 304 L1060 304" stroke="#475569" stroke-width="4" marker-end="url(#arrow)"/>
+<rect x="1075" y="267" width="245" height="74" rx="12" fill="#DCFCE7" stroke="#4ADE80" stroke-width="3"/>
+<text x="1197" y="305" class="cn block" fill="#166534">DF · FFN</text>
+
+<!-- frequency illustration -->
+<path d="M1380 240 L1380 350" stroke="#CBD5E1" stroke-width="3"/>
+<text x="1420" y="242" class="cn h2" fill="#334155">阶段内所有 GPU / 算子</text>
+<rect x="1420" y="267" width="385" height="74" rx="12" fill="#E2E8F0"/>
+<path d="M1450 321 L1490 287 L1530 321 L1570 287 L1610 321 L1650 287 L1690 321 L1730 287 L1770 321" fill="none" stroke="#475569" stroke-width="5"/>
+<text x="1612" y="367" class="cn small center">使用同一频率策略（Uniform DVFS）</text>
+
+<!-- connector -->
+<path d="M960 389 L960 432" stroke="#475569" stroke-width="5" marker-end="url(#arrow)"/>
+
+<!-- Section 2 left Dense -->
+<rect x="55" y="440" width="815" height="430" rx="22" fill="#EFF6FF" stroke="#93C5FD" stroke-width="3"/>
+<text x="90" y="490" class="cn h1" fill="#1E3A8A">为什么 Dense 能够预测？</text>
+<text x="90" y="531" class="cn body">FFN 全激活，计算路径与工作量相对稳定</text>
+
+<rect x="90" y="572" width="190" height="67" rx="12" fill="#FFFFFF" stroke="#93C5FD" stroke-width="2"/><text x="185" y="607" class="cn block" fill="#1E40AF">TP</text>
+<rect x="310" y="572" width="190" height="67" rx="12" fill="#FFFFFF" stroke="#93C5FD" stroke-width="2"/><text x="405" y="607" class="cn block" fill="#1E40AF">Batch Size</text>
+<rect x="530" y="572" width="265" height="67" rx="12" fill="#FFFFFF" stroke="#93C5FD" stroke-width="2"/><text x="662" y="607" class="cn block" fill="#1E40AF">Input Length</text>
+<path d="M442 650 L442 687" stroke="#2563EB" stroke-width="5" marker-end="url(#arrowBlue)"/>
+
+<rect x="130" y="696" width="625" height="76" rx="13" fill="#DBEAFE"/>
+<text x="442" y="735" class="cn block" fill="#1E3A8A">Dense FFN：全部专家 / 参数激活</text>
+<path d="M442 776 L442 806" stroke="#2563EB" stroke-width="5" marker-end="url(#arrowBlue)"/>
+<text x="442" y="839" class="cn h2 center" fill="#166534">Runtime 指标 → 时延 / 能耗预测</text>
+
+<!-- Section 2 right MoE -->
+<rect x="900" y="440" width="965" height="430" rx="22" fill="#FFF7ED" stroke="#FDBA74" stroke-width="3"/>
+<text x="935" y="490" class="cn h1" fill="#9A3412">为什么 MoE 不能直接套用？</text>
+<text x="935" y="531" class="cn body">FFN 稀疏激活：相同 Runtime 配置，也可能产生不同执行负载</text>
+
+<rect x="935" y="568" width="300" height="67" rx="12" fill="#FFFFFF" stroke="#FDBA74" stroke-width="2"/>
+<text x="1085" y="603" class="cn block" fill="#9A3412">相同 TP / Batch / Len</text>
+<path d="M1245 602 L1320 602" stroke="#DC2626" stroke-width="5" marker-end="url(#arrowRed)"/>
+<rect x="1335" y="557" width="485" height="90" rx="13" fill="#FFEDD5" stroke="#FB923C" stroke-width="3"/>
+<text x="1577" y="588" class="cn h2 center" fill="#9A3412">Router 动态选择专家</text>
+<text x="1577" y="624" class="cn small center">不同 Token → 不同专家组合</text>
+
+<!-- hot/cold experts -->
+<text x="935" y="694" class="cn h2" fill="#9A3412">隐藏变量：专家冷热度 / 负载分布</text>
+<g>
+ <rect x="935" y="718" width="98" height="62" rx="10" fill="#FEE2E2" stroke="#EF4444" stroke-width="4"/><text x="984" y="750" class="cn block" fill="#B91C1C">E1</text>
+ <rect x="1047" y="718" width="98" height="62" rx="10" fill="#FED7AA" stroke="#F97316" stroke-width="3"/><text x="1096" y="750" class="cn block" fill="#C2410C">E2</text>
+ <rect x="1159" y="718" width="98" height="62" rx="10" fill="#E2E8F0"/><text x="1208" y="750" class="cn block" fill="#64748B">E3</text>
+ <rect x="1271" y="718" width="98" height="62" rx="10" fill="#FEE2E2" stroke="#EF4444" stroke-width="4"/><text x="1320" y="750" class="cn block" fill="#B91C1C">E4</text>
+ <rect x="1383" y="718" width="98" height="62" rx="10" fill="#E2E8F0"/><text x="1432" y="750" class="cn block" fill="#64748B">E5</text>
+ <rect x="1495" y="718" width="98" height="62" rx="10" fill="#E2E8F0"/><text x="1544" y="750" class="cn block" fill="#64748B">E6</text>
+</g>
+<text x="1640" y="739" class="cn small" fill="#B91C1C">热点：排队 / 计算高</text>
+<text x="1640" y="774" class="cn small">冷门：利用率低</text>
+<text x="1382" y="836" class="cn h2 center" fill="#B91C1C">仅靠 Runtime 指标，无法准确预测时延与能耗</text>
+
+<!-- bottom conclusion -->
+<path d="M960 871 L960 912" stroke="#475569" stroke-width="5" marker-end="url(#arrow)"/>
+<rect x="55" y="920" width="1810" height="130" rx="22" fill="#0F172A"/>
+<text x="95" y="964" class="cn h1" fill="#FFFFFF">研究空白与我们的工作</text>
+<text x="95" y="1010" class="cn body" fill="#CBD5E1">现有能耗优化尚未显式建模 MoE 的专家路由与冷热特性</text>
+<rect x="840" y="941" width="975" height="86" rx="14" fill="#1E293B" stroke="#38BDF8" stroke-width="3"/>
+<text x="1327" y="976" class="cn h2 center" fill="#7DD3FC">Runtime 指标 + 专家冷热度 / 路由负载</text>
+<text x="1327" y="1011" class="cn h2 center" fill="#FFFFFF">→ 面向 MoE 的性能—能效联合预测与自适应优化</text>
+</svg>

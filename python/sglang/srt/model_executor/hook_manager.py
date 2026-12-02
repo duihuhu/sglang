@@ -51,6 +51,11 @@ def register_forward_hooks(model: nn.Module, hook_specs: List[dict[str, Any]]) -
             )
             continue
 
+        register_module = getattr(hook, "register_module", None)
+        if register_module is not None:
+            for module_name, module in matched:
+                register_module(module_name, module)
+
         for module_name, module in matched:
             _ = module.register_forward_hook(hook)
             logger.info(f"Registered forward hook '{spec_name}' " f"on {module_name}")

@@ -64,7 +64,7 @@ class ExpertLocationDispatchInfo:
             partial_logical_to_all_physical_map_num_valid=expert_location_metadata.logical_to_all_physical_map_num_valid[
                 layer_id, :
             ],
-            num_physical_experts=expert_location_metadata.num_physical_experts,
+            num_physical_experts=expert_location_metadata.num_physical_experts_at(layer_id),
         )
 
 

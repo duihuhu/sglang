@@ -300,6 +300,9 @@ def fused_experts_ampere_ep_to_triton(
         runner_config.num_fused_shared_experts or 0
     )
     topk_output = dispatch_output.topk_output
+    # FlashInfer MoeAlltoAll preserves global expert IDs and marks padded slots
+    # with runner_config.num_experts. Convert this rank's global range to local
+    # IDs immediately before the Triton local-expert kernel.
     local_topk_ids = _map_global_topk_ids_to_local(
         topk_output.topk_ids,
         num_local_routed_experts=num_local_routed,

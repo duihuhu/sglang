@@ -281,7 +281,6 @@ artifacts/
 # Internal, non-published docs
 internal-docs/
 
-# MoE energy benchmark generated artifacts
-/benchmark/moe-energy/**/data/
-/benchmark/moe-energy/**/logs/
-/benchmark/moe-energy/**/fig/
+# MoE energy: only the motivation subtree is eligible for Git.
+/benchmark/moe-energy/*
+!/benchmark/moe-energy/motivation/

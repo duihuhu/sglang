@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from dataclasses import dataclass
 from enum import IntEnum, auto
 from typing import (
@@ -94,6 +95,10 @@ from sglang.srt.eplb.expert_location_dispatch import (
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import get_moe_runner_backend
+from sglang.srt.layers.moe.balanced_routing import (
+    BalancedRouter,
+    BalancedRoutingConfig,
+)
 from sglang.srt.layers.moe.utils import (
     has_per_rank_fused_shared_slots,
 )
@@ -230,6 +235,7 @@ class TopKConfig:
     # Draft-side MoE blocks set this False so they never write the target's
     # process-global routed-experts capture buffer.
     allow_routed_experts_capture: bool = True
+    balanced_router: Optional[BalancedRouter] = None
 
 
 # -------------------------------- TopKOutput ---------------------------------------
@@ -442,6 +448,8 @@ class TopK(BaseFusedOp):
         # flashinfer_mxfp4 backend only: True -> STANDARD (Mxfp4FlashinferTrtllmMoEMethod
         # consumes), False -> BYPASSED (flashinfer's own mxfp4 kernel). No-op otherwise.
         self.is_fp4_experts = is_fp4_experts
+        balanced_routing_config = BalancedRoutingConfig.from_env()
+        self.balanced_router = BalancedRouter(balanced_routing_config, layer_id)
         self.topk_config = TopKConfig(
             top_k=top_k,
             use_grouped_topk=use_grouped_topk,
@@ -457,7 +465,19 @@ class TopK(BaseFusedOp):
             output_format=output_format,
             scoring_func=scoring_func,
             allow_routed_experts_capture=allow_routed_experts_capture,
+            balanced_router=self.balanced_router,
         )
+
+    def get_balanced_routing_config(self) -> dict:
+        """Return the validated, effective inference routing configuration."""
+        return self.balanced_router.effective_config()
+
+    def get_balanced_routing_diagnostics(self) -> Optional[dict]:
+        return self.balanced_router.last_diagnostics
+
+    def set_energy_quota_plan(self, plan) -> None:
+        """Install the planner's device-resident soft-quota contract."""
+        self.balanced_router.set_energy_quota_plan(plan)
 
     def _apply_waterfill(self, topk_output: TopKOutput, num_tokens: int) -> TopKOutput:
         if self.enable_waterfill and self.waterfill_balancer is None:
@@ -508,7 +528,11 @@ class TopK(BaseFusedOp):
         num_token_non_padded: Optional[torch.Tensor] = None,
         expert_location_dispatch_info: Optional[ExpertLocationDispatchInfo] = None,
     ) -> TopKOutput:
-        if self.topk_config.output_format is not None:
+        # Instrumented routing needs explicit ids/weights. Natural mode retains the
+        # existing backend-specific dispatch unchanged.
+        if self.balanced_router.config.enabled:
+            output_format = TopKOutputFormat.STANDARD
+        elif self.topk_config.output_format is not None:
             output_format = self.topk_config.output_format
         elif get_moe_runner_backend().is_triton_kernels():
             output_format = TopKOutputFormat.TRITON_KERNEL
@@ -2257,6 +2281,50 @@ def select_experts(
             topk=num_routed_topk if _use_aiter else top_k,
             renormalize=renormalize,
         )
+
+    balanced_router = topk_config.balanced_router
+    if balanced_router is not None and balanced_router.config.enabled:
+        if num_token_non_padded is not None:
+            raise NotImplementedError(
+                "balanced routing does not support DeepEP num_token_non_padded "
+                "device scalars because reading them on the host would synchronize "
+                "CUDA; natural routing is unchanged"
+            )
+        if num_fused_shared_experts:
+            raise ValueError(
+                "balanced routing does not support fused shared expert slots"
+            )
+        if (
+            use_grouped_topk
+            or correction_bias is not None
+            or custom_routing_function is not None
+        ):
+            raise ValueError(
+                "balanced routing currently supports plain softmax TopK only"
+            )
+        topk_weights, topk_ids = balanced_router.reroute(
+            router_logits,
+            topk_ids,
+            renormalize=renormalize,
+            scoring_func=scoring_func,
+            num_active_tokens=None,
+        )
+        # Any packed carrier was produced from natural ids and is now invalid.
+        packed_topk = None
+
+    # Profiling-only frozen replay. Natural routing takes one process-constant
+    # false branch and allocates/imports nothing.
+    if os.environ.get("SGLANG_WINDOW_ROUTING_PLAN"):
+        if num_token_non_padded is not None:
+            raise NotImplementedError("window plan replay requires CUDA graph/padding disabled")
+        if num_fused_shared_experts or use_grouped_topk or correction_bias is not None:
+            raise ValueError("window plan replay currently supports plain Qwen3-MoE TopK only")
+        from sglang.srt.layers.moe.window_plan_replay import get_window_plan_replay
+        replay = get_window_plan_replay()
+        topk_ids, topk_weights = replay.apply(
+            int(layer_id), router_logits, topk_ids, renormalize=renormalize
+        )
+        packed_topk = None
 
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
     simulate_round_robin_experts = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
